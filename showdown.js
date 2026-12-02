@@ -1,7 +1,13 @@
 const { randomBytes, randomUUID } = require('node:crypto');
 const QR = require('qrcode');
 const { existsSync, readdirSync } = require('node:fs');
-const bank = require('./showdown-v2-bank');
+const bank = require('./showdown-question-bank');
+const names = [...new Set(bank.map(q => q.category))];
+const bankIds = new Set(bank.map(q => q.id));
+const hasMemory = q => Boolean(q.image || q.memory);
+const isText = q => !hasMemory(q) && !q.visual;
+const levels = [1,2,3];
+const groupLevels = rows => levels.map(level => rows.filter(q => q.difficulty === level));
 const originalAvatarCount = require('./avatars');
 const avatarDirectory = __dirname + '/showdown/portraits';
 const extraAvatars = existsSync(avatarDirectory) ? readdirSync(avatarDirectory) : [];
@@ -17,29 +23,27 @@ const shuffle = array => {
   return copy;
 };
 
-function makePlan() {
-  const categories = new Map();
+function makePlan(excluded = new Set(), soloPlayers = 4) {
+  const available = shuffle(bank.filter(q => !excluded.has(q.id)));
   const reserve = new Set();
-  const names = [...new Set(bank.map(q => q.category))];
   for (const name of names) {
-    const byLevel = [1,2,3].map(level => shuffle(bank.filter(q => q.category === name && q.difficulty === level && !(level === 1 && q.image))).slice(0, 6));
-    if (byLevel.every(rows => rows.length === 6)) {
-      categories.set(name, byLevel);
-      byLevel.flat().forEach(q => reserve.add(q));
+    for (const [index, rows] of groupLevels(available.filter(q => q.category === name)).entries()) {
+      // Keep up to six per level for each solo category, while leaving cards for Mixte.
+      const keep = Math.min(6, Math.max(0,rows.length - (index < 2 ? 2 : 0)));
+      const candidates = [...rows].sort((a,b) => Number(hasMemory(a)) - Number(hasMemory(b)));
+      candidates.slice(0,keep).forEach(q => reserve.add(q));
     }
   }
-  if (categories.size < 5) throw Error('Il faut cinq catégories complètes pour la manche 3.');
-  const pool = shuffle(bank.filter(q => !reserve.has(q)));
+  const pool = available.filter(q => !reserve.has(q));
   const quotas = [[12,8],[8,12]];
-  const mixedPool = pool.filter(q => q.difficulty < 3 && q.question.length <= 135);
   for (const level of [1,2]) {
-    if (mixedPool.filter(q => q.difficulty === level).length < quotas[0][level-1] + quotas[1][level-1]) {
-      throw Error('Questions collectives insuffisantes.');
+    if (pool.filter(q => q.difficulty === level).length < 20) {
+      throw Error('Il faut assez de questions faciles et intermédiaires pour les deux manches. Réactive des questions.');
     }
   }
-  const themes = shuffle(names);
+  const themes = shuffle(names).filter(name => pool.filter(q => q.category === name && q.difficulty < 3).length >= 2);
   const counts = new Map(themes.map(name => [name,[1,2].map(level =>
-    mixedPool.filter(q => q.category === name && q.difficulty === level).length)]));
+    pool.filter(q => q.category === name && q.difficulty === level).length)]));
   const failed = new Set();
   function assign(index, remaining) {
     if (index === themes.length) return [];
@@ -47,7 +51,6 @@ function makePlan() {
     if (failed.has(key)) return null;
     const available = counts.get(themes[index]);
     for (const [first,second] of shuffle([[0,0],[0,1],[1,0],[1,1]])) {
-      if (themes[index] === 'Énigmes, logique & mémoire' && first !== 0) continue;
       if (!remaining[0][first] || !remaining[1][second] || !available[first]
         || available[second] < (first === second ? 2 : 1)) continue;
       const next = remaining.map(row => [...row]);
@@ -59,35 +62,41 @@ function makePlan() {
     failed.add(key);
     return null;
   }
+  // Favor category coverage. Under a very restrictive selection, keep the difficulty quotas.
   const assignments = assign(0,quotas);
-  if (!assignments) throw Error('Chaque catégorie doit fournir une question distincte à chacune des deux manches.');
   const take = (level,name) => {
-    const match = q => q.difficulty === level && (!name || q.category === name) && q.question.length <= 135;
-    const memoryIndex = name ? pool.findIndex(q => match(q) && q.image) : -1;
-    const index = memoryIndex < 0 ? pool.findIndex(match) : memoryIndex;
+    const index = pool.findIndex(q => q.difficulty === level && (!name || q.category === name));
     return pool.splice(index,1)[0];
   };
-  const collective = quotas.map((_,round) => themes.map((name,index) => take(assignments[index][round],name)));
-  for (const [round,rows] of collective.entries()) {
-    for (const level of [1,2]) {
-      const remaining = quotas[round][level-1] - rows.filter(q => q.difficulty === level).length;
-      for (let i = 0; i < remaining; i++) rows.push(take(level));
+  const collective = quotas.map((quota,round) => {
+    const rows = assignments ? themes.map((name,index) => take(assignments[index][round],name)) : [];
+    for (const [index, count] of quota.entries()) {
+      const remaining = count - rows.filter(q => q.difficulty === index + 1).length;
+      for (let i = 0; i < remaining; i++) rows.push(take(index+1));
     }
-    collective[round] = shuffle(rows);
-  }
+    return shuffle(rows);
+  });
   const pairs = [];
   for (const name of names) {
     for (const level of [2,3]) {
-      const group = pool.filter(q => q.category === name && q.difficulty === level && !q.visual && !q.image && q.question.length <= 92
-        && q.options.every(o => o.length <= 35)).sort((a,b) => a.question.length - b.question.length);
-      while (group.length >= 2) pairs.push(group.splice(0,2));
+      const group = pool.filter(q => q.category === name && q.difficulty === level && isText(q))
+        .sort((a,b) => a.question.length - b.question.length);
+      for (let i = 0; i + 1 < group.length; i += 2) pairs.push([group[i],group[i+1]]);
     }
   }
-  const finals = shuffle(pairs);
-  if (finals.length < 8) throw Error('Questions de finale insuffisantes.');
-  const paired = new Set(finals.flat());
-  const spare = [...pool.filter(q => !paired.has(q) && !q.image && !q.visual), ...shuffle(finals.slice(22).flat())];
-  return { categories, collective, finals: finals.slice(0,22), spare };
+  // Keep the 90-second finale rapid and assign comparable prompts to both players.
+  const short = pair => pair.every(q => q.question.length <= 110 && q.options.every(o => o.length <= 45));
+  const finals = [...shuffle(pairs.filter(short)), ...shuffle(pairs.filter(pair => !short(pair)))].slice(0,22);
+  if (finals.length !== 22) throw Error('Il faut 44 questions textuelles appariées pour la finale. Réactive des questions.');
+  const committed = new Set([...collective.flat(),...finals.flat()]);
+  const remaining = available.filter(q => !committed.has(q));
+  const categories = new Map(names.flatMap(name => {
+    const rows = remaining.filter(q => q.category === name);
+    return rows.length >= 6 ? [[name,groupLevels(rows)]] : [];
+  }));
+  if (categories.size < soloPlayers) throw Error(`Il faut ${soloPlayers} catégories avec au moins six questions pour la manche 3.`);
+  const spare = remaining.filter(q => isText(q) && !reserve.has(q));
+  return { categories, collective, finals, spare };
 }
 
 function installShowdown(app, io) {
@@ -96,7 +105,7 @@ function installShowdown(app, io) {
   // Faster feedback only for local automated tests. Competitive timings remain fixed in normal use.
   const speed = process.env.NODE_ENV === 'test' ? Number(process.env.SHOWDOWN_CLOCK) || 1 : 1;
   const duration = ms => Math.max(50, Math.round(ms * speed));
-  const ms = {answer:duration(10000), solo:duration(15000), memory:duration(6000),
+  const ms = {answer:duration(10000), memory:duration(6000),
     ranking:duration(8000), final:duration(90000)};
   const powers = {1:['half','challenge'],2:['double','block','steal']};
 
@@ -120,52 +129,63 @@ function installShowdown(app, io) {
   const rank = list => [...list].sort((a,b) => b.score - a.score || a.seed - b.seed);
   const competitive = r => players(r).filter(p => r.active.includes(p.id));
   const summary = p => ({id:p.id, name:p.name, avatar:p.avatar, score:p.score, online:!!p.socket});
-  const availableHelpers = r => players(r).filter(p => !r.active.includes(p.id) && p.socket);
-  function publicQuestion(r, host, player) {
+  const availableHelpers = r => players(r).filter(p => !r.active.includes(p.id));
+  const stageThreeCount = count => count === 8 ? 4 : Math.min(5,count);
+  const soloRows = (r,name) => r.plan.categories.get(name)?.map(rows => rows.filter(q => !r.played.has(q.id)));
+  const pickCategories = r => [...r.plan.categories.keys()].map(name => ({
+    name, used:r.used.has(name), counts:soloRows(r,name).map(rows => rows.length),
+  }));
+
+  function publicQuestion(r, display, admin, player) {
     if (!r.q || !['observe','reading','question','assisted','correction','barrage','finalRun'].includes(r.phase)) return null;
-    if (r.phase === 'observe') return {image:r.q.image};
-    if (r.phase === 'reading') return {text:host ? r.q.question : undefined, visual:r.q.visual};
-    if (r.phase === 'finalRun' && !host) return player?.id === r.turn ? {options:r.q.options} : null;
-    if (r.phase === 'assisted' && !host && player?.id !== r.called) return null;
-    if (r.round === 3 && !host && player?.id !== r.turn && player?.id !== r.called) return null;
-    if (r.phase === 'barrage' && !host && !r.tie?.ids.includes(player?.id)) return null;
+    if (r.phase === 'observe') return {image:r.q.image, memory:r.q.memory};
+    if (r.phase === 'reading') return {text:display ? r.q.question : undefined, visual:display ? r.q.visual : undefined, solution:admin ? r.q.options[r.q.correct] : undefined};
+    if (r.phase === 'finalRun' && !display) return player?.id === r.turn ? {options:r.q.options} : null;
+    if (r.phase === 'assisted' && !display && player?.id !== r.called) return null;
+    if (r.round === 3 && !display && player?.id !== r.turn && player?.id !== r.called) return null;
+    if (r.phase === 'barrage' && !display && !r.tie?.ids.includes(player?.id)) return null;
     const hidden = r.phase === 'question' ? r.powersByPlayer.get(player?.id)?.hidden : null;
     return {text:r.q.question, visual:r.q.visual, options:r.q.options.map((o,i) => hidden?.includes(i) ? null : o),
       image:r.phase === 'correction' ? r.q.image : undefined,
+      memory:r.phase === 'correction' ? r.q.memory : undefined,
+      explanation:r.phase === 'correction' ? r.q.explanation : undefined,
+      solution:admin && r.round < 4 ? r.q.options[r.q.correct] : undefined,
       correct:r.phase === 'correction' ? r.q.correct : undefined};
   }
 
-  function snapshot(r, host, player) {
+  function snapshot(r, display, admin, player) {
     const reveal = r.phase !== 'lobby' || (r.players.size > 0 && players(r).every(p => p.avatar));
     return {
       code:r.code, phase:r.phase, round:r.round, ends:r.ends, serverNow:Date.now(), ticket:r.ticket,
+      paused:r.paused, remaining:r.remaining, clockId:r.clockId,
       count:r.players.size, capacity:r.capacity, closed:r.closed, avatars:avatarCount,
       taken:players(r).filter(p => p.avatar && p !== player).map(p => p.avatar),
       lobby: r.phase === 'lobby' ? players(r).map(p => ({
-        id:host ? p.id : undefined, ready:!!p.avatar, online:!!p.socket, ...(reveal ? summary(p) : {}),
+        id:admin ? p.id : undefined, ready:!!p.avatar, online:!!p.socket, ...(reveal ? summary(p) : {}),
       })) : [],
       allReady: r.players.size >= 3 && players(r).every(p => p.avatar && p.socket),
       me:player ? {...summary(player), active:r.active.includes(player.id), powers:r.round < 3 && r.active.includes(player.id) ? player.powers : null, pick:r.answers.get(r.phase === 'correction' && player.id === r.called ? r.turn : player.id),
         rank: r.active.includes(player.id) ? 1 + competitive(r).filter(p => p.score > player.score).length : null,
         selected:r.powersByPlayer.get(player.id)?.power, blocked:r.blocked.has(player.id)} : null,
-      q:publicQuestion(r,host,player), number:r.index + 1, total:r.sequence.length,
+      q:publicQuestion(r,display,admin,player), number:r.index + 1, total:r.sequence.length,
       category:r.category, difficulty:r.round === 3 ? r.q?.difficulty : undefined,
       ranking:['ranking','qualification'].includes(r.phase) ? rank(competitive(r)).map(summary) : [],
       qualifiers:r.phase === 'qualification' ? r.qualified : [],
       targets:r.phase === 'reading' && player && r.active.includes(player.id) ? competitive(r).filter(p => p !== player).map(summary) : [],
-      results:r.phase === 'correction' ? (host ? r.results : r.results.filter(item => item.id === player?.id)) : [],
-      challenges:host && r.phase === 'correction' ? r.challenges : [],
+      results:r.phase === 'correction' ? (display ? r.results : r.results.filter(item => item.id === player?.id)) : [],
+      challenges:display && r.phase === 'correction' ? r.challenges : [],
       challenge: player && ['reading','question'].includes(r.phase)
         ? [...r.powersByPlayer].filter(([,action]) => action.power === 'challenge' && action.target === player.id)
           .map(([id]) => summary(r.players.get(id))) : [],
       called:r.called ? summary(r.players.get(r.called)) : null,
-      availableHelpers:host && r.phase === 'pick' ? availableHelpers(r).map(summary) : [],
-      helperCount:host && r.phase === 'pick' ? Math.min(2,availableHelpers(r).length) : 0,
-      helpers:r.round === 3 && r.phase === 'question' && player?.id === r.turn ? r.helpers.filter(id => r.players.get(id)?.socket).map(id => summary(r.players.get(id))) : [],
+      availableHelpers:admin && ['pick','pickConfirmed'].includes(r.phase) ? availableHelpers(r).map(summary) : [],
+      helperCount:admin && ['pick','pickConfirmed'].includes(r.phase) ? Math.min(2,availableHelpers(r).length) : 0,
+      helpers:r.round === 3 && r.phase === 'question' && player?.id === r.turn ? r.helpers.map(id => summary(r.players.get(id))) : [],
       turn:r.turn ? summary(r.players.get(r.turn)) : null,
-      categories:host && r.phase === 'pick' ? [...r.plan.categories.keys()].filter(name => !r.used.has(name)) : [],
+      categories:display && ['pick','pickConfirmed'].includes(r.phase) ? pickCategories(r) : [],
+      draft:admin && ['pick','pickConfirmed'].includes(r.phase) ? r.draft : undefined,
       tie:r.phase === 'barrage' ? r.tie.slots : null,
-      oral:host && r.phase === 'tieWait' ? r.tie.ids.map(id => summary(r.players.get(id))) : [],
+      oral:admin && r.phase === 'tieWait' ? r.tie.ids.map(id => summary(r.players.get(id))) : [],
       finalScore:r.round === 4 && r.turn ? r.players.get(r.turn).score : null,
       target:r.round === 4 && r.finalIndex === 1 ? r.players.get(r.finalists[0]).score : null,
       feedback:r.phase === 'finalRun' ? r.feedback : null,
@@ -175,23 +195,46 @@ function installShowdown(app, io) {
   }
 
   function push(r) {
-    if (r.hostSocket) namespace.to(r.hostSocket).emit('showdown:state', snapshot(r,true));
-    if (r.remoteSocket) namespace.to(r.remoteSocket).emit('showdown:state', snapshot(r,true));
+    if (r.hostSocket) namespace.to(r.hostSocket).emit('showdown:state', snapshot(r,true,false));
+    if (r.remoteSocket) namespace.to(r.remoteSocket).emit('showdown:state', snapshot(r,true,true));
     for (const p of players(r)) {
-      if (p.socket) namespace.to(p.socket).emit('showdown:state', snapshot(r,false,p));
+      if (p.socket) namespace.to(p.socket).emit('showdown:state', snapshot(r,false,false,p));
     }
+  }
+
+  function armTimer(r, delay) {
+    r.ends = Date.now() + delay;
+    r.timer = setTimeout(r.onTimer,delay);
   }
 
   function phase(r, next, delay, callback) {
     clearTimeout(r.timer);
     r.phase = next;
     r.ticket++;
-    r.ends = delay ? Date.now() + delay : 0;
-    if (delay) r.timer = setTimeout(callback, delay);
+    r.ends = 0;
+    r.onTimer = callback;
+    if (delay) {
+      r.clockId++;
+      armTimer(r,delay);
+    }
+    push(r);
+  }
+
+  function togglePause(r) {
+    if (!r.paused) {
+      r.remaining = r.ends ? Math.max(1,r.ends - Date.now()) : 0;
+      clearTimeout(r.timer);
+      r.ends = 0;
+    } else if (r.onTimer && r.remaining) {
+      armTimer(r,r.remaining);
+      r.remaining = 0;
+    }
+    r.paused = !r.paused;
     push(r);
   }
 
   function prepareQuestion(r, source) {
+    r.played.add(source.id);
     const options = shuffle(source.options);
     r.q = {...source, options, correct:options.indexOf(source.options[0])};
     r.answers = new Map();
@@ -203,11 +246,8 @@ function installShowdown(app, io) {
     r.powersByPlayer.clear();
     r.called = null;
     prepareQuestion(r,r.sequence[r.index]);
-    const begin = () => {
-      if (r.round < 3) phase(r,'reading');
-      else phase(r,'question',ms.solo,() => correct(r));
-    };
-    if (r.q.image) phase(r,'observe',ms.memory,begin);
+    const begin = () => phase(r,'reading');
+    if (hasMemory(r.q)) phase(r,'observe',ms.memory,begin);
     else begin();
   }
 
@@ -257,8 +297,8 @@ function installShowdown(app, io) {
       if (r.round < 3 && (r.index + 1) % 10 === 0) return phase(r,'ranking',ms.ranking,() => nextQuestion(r));
       return nextQuestion(r);
     }
-    if (r.round === 1) return qualify(r,Math.min(r.active.length,Math.max(4,Math.ceil(r.active.length * 0.8))));
-    if (r.round === 2) return qualify(r,Math.min(5,r.active.length));
+    if (r.round === 1) return qualify(r,r.players.size === 8 ? 6 : Math.min(r.active.length,Math.max(4,Math.ceil(r.active.length * 0.8))));
+    if (r.round === 2) return qualify(r,r.players.size === 8 ? 4 : stageThreeCount(r.active.length));
     if (r.turnIndex + 1 < r.order.length) return phase(r,'turnDone');
     r.turn = null;
     qualify(r,2);
@@ -284,7 +324,11 @@ function installShowdown(app, io) {
   }
 
   function tieQuestion(r) {
-    const q = r.plan.spare.shift();
+    const index = r.plan.spare.findIndex(q => !r.played.has(q.id)
+      && (r.round !== 4 || q.difficulty >= 2)
+      && (r.round === 4 || r.used.has(q.category)
+        || (soloRows(r,q.category)?.flat().length || 0) > 6));
+    const q = index < 0 ? null : r.plan.spare.splice(index,1)[0];
     if (!q) {
       r.q = null;
       return phase(r,'tieWait');
@@ -329,6 +373,7 @@ function installShowdown(app, io) {
     r.category = null;
     r.called = null;
     r.helpers = [];
+    r.draft = null;
     phase(r,'pick');
   }
 
@@ -368,7 +413,7 @@ function installShowdown(app, io) {
   }
 
   function answer(r,p,{choice,ticket} = {}) {
-    if (ticket !== r.ticket || !r.q || Date.now() >= r.ends || !Number.isInteger(choice) || choice < -1 || choice > 3) return;
+    if (r.paused || ticket !== r.ticket || !r.q || Date.now() >= r.ends || !Number.isInteger(choice) || choice < -1 || choice > 3) return;
     if (r.phase === 'finalRun') {
       if (r.turn !== p.id) return;
       const ok = choice === r.q.correct;
@@ -405,7 +450,7 @@ function installShowdown(app, io) {
   }
 
   function usePower(r,p,{power,target,ticket} = {}) {
-    if (ticket !== r.ticket || r.phase !== 'reading' || !r.active.includes(p.id)
+    if (r.paused || ticket !== r.ticket || r.phase !== 'reading' || !r.active.includes(p.id)
       || !powers[r.round]?.includes(power) || !p.powers[power] || r.powersByPlayer.has(p.id)) return 'Joker indisponible.';
     if (['block','steal','challenge'].includes(power)) {
       if (target === p.id || !r.active.includes(target)) return 'Cible indisponible.';
@@ -426,6 +471,7 @@ function installShowdown(app, io) {
       return p?.socket === s.id ? p : null;
     };
     const host = r => r?.hostSocket === s.id || r?.remoteSocket === s.id;
+    const admin = r => r?.remoteSocket === s.id;
     s.on('showdown:host',({code,key,remote} = {},reply = () => {}) => {
       if (s.data.code) return reply({error:'Recharge la page pour changer de salon.'});
       let r = rooms.get(code);
@@ -433,7 +479,8 @@ function installShowdown(app, io) {
       if (!r || !key || r.key !== key) {
         do { code = randomBytes(3).toString('hex').toUpperCase(); } while (rooms.has(code));
         r = {code, key:randomUUID(), players:new Map(), nextSeed:0, capacity:Math.min(35,avatarCount), closed:false,
-          phase:'lobby', round:0, ticket:0, ends:0, index:-1, sequence:[], active:[], finalists:[],
+          phase:'lobby', round:0, ticket:0, ends:0, clockId:0, paused:false, remaining:0, index:-1,
+          sequence:[], active:[], finalists:[], played:new Set(), excluded:new Set(),
           qualified:[], used:new Set(), answers:new Map(), powersByPlayer:new Map(), blocked:new Set(), answerOrder:0};
         rooms.set(code,r);
       }
@@ -475,7 +522,7 @@ function installShowdown(app, io) {
     });
     s.on('showdown:assist',({id,ticket} = {},reply = () => {}) => {
       const r = current(), p = player(r);
-      if (!p || r.round !== 3 || r.phase !== 'question' || p.id !== r.turn || r.answers.has(p.id)
+      if (!p || r.paused || r.round !== 3 || r.phase !== 'question' || p.id !== r.turn || r.answers.has(p.id)
         || ticket !== r.ticket || Date.now() >= r.ends || !r.helpers.includes(id) || !r.players.get(id)?.socket) {
         return reply({error:'Ce collègue n’est plus disponible pour cette question.'});
       }
@@ -486,7 +533,9 @@ function installShowdown(app, io) {
     });
     s.on('showdown:control',({action,value,ticket} = {}, reply = () => {}) => {
       const r = current();
-      if (!host(r) || ticket !== r.ticket) return;
+      if (!admin(r) || ticket !== r.ticket) return reply({error:'Commande indisponible.'});
+      if (action === 'pause' && !['lobby','winner'].includes(r.phase)) { togglePause(r); return reply({}); }
+      if (r.paused) return reply({error:'La partie est en pause.'});
       if (r.phase === 'lobby') {
         if (action === 'close') r.closed = !r.closed;
         if (action === 'cap' && Number.isInteger(value) && value >= Math.max(3,r.players.size)) r.capacity = Math.min(50,avatarCount,value);
@@ -495,8 +544,8 @@ function installShowdown(app, io) {
           if (removed.socket) namespace.to(removed.socket).emit('showdown:removed');
           r.players.delete(value);
         }
-        if (action === 'start' && snapshot(r,true).allReady) {
-          try { r.plan = makePlan(); } catch(error) { return reply({error:error.message}); }
+        if (action === 'start' && snapshot(r,true,true).allReady) {
+          try { r.plan = makePlan(r.excluded,stageThreeCount(r.players.size)); } catch(error) { return reply({error:error.message}); }
           r.closed = true;
           r.active = players(r).map(p => p.id);
           roundStart(r,1);
@@ -519,19 +568,47 @@ function installShowdown(app, io) {
           || helpers.length !== new Set(helpers).size || !helpers.every(id => eligibleHelpers.some(p => p.id === id))) {
           return reply({error:'Choisis les collègues-jokers disponibles.'});
         }
-        if (!r.plan.categories.has(category) || r.used.has(category) || !Array.isArray(levels) || levels.length !== 6
-          || !levels.every(level => [1,2,3].includes(level))) return reply({error:'Choisis une catégorie et six niveaux.'});
-        r.helpers = [...helpers];
-        const choices = r.plan.categories.get(category).map(rows => [...rows]);
-        r.used.add(category);
+        const choices = typeof category === 'string' && soloRows(r,category);
+        if (!choices || r.used.has(category) || !Array.isArray(levels) || levels.length !== 6
+          || !levels.every(level => [1,2,3].includes(level))
+          || choices.some((rows,i) => levels.filter(level => level === i+1).length > rows.length)) {
+          return reply({error:'Choisis une catégorie et six questions disponibles.'});
+        }
+        r.draft = {category, levels:[...levels], helpers:[...helpers]};
         r.category = category;
+        phase(r,'pickConfirmed');
+      }
+      else if (action === 'back' && r.phase === 'pickConfirmed') {
+        r.category = null;
+        phase(r,'pick');
+      }
+      else if (action === 'next' && r.phase === 'pickConfirmed') {
+        const {category,levels,helpers} = r.draft;
+        const choices = soloRows(r,category).map(rows => shuffle(rows));
+        r.used.add(category);
+        r.helpers = [...helpers];
         r.sequence = levels.map(level => choices[level - 1].shift());
+        r.draft = null;
         nextQuestion(r);
       }
       else if (action === 'next' && r.phase === 'turnDone') pick(r,r.turnIndex + 1);
       else if (action === 'next' && r.phase === 'finalReady') finalStart(r);
       else if (action === 'decide' && r.phase === 'tieWait' && r.tie.ids.includes(value)) tieWinner(r,value);
       reply({});
+    });
+    s.on('showdown:bank',(reply = () => {}) => {
+      const r = current();
+      if (!admin(r) || typeof reply !== 'function') return;
+      reply({rows:bank,excluded:[...r.excluded],editable:r.phase === 'lobby'});
+    });
+    s.on('showdown:exclusions',(ids,reply = () => {}) => {
+      const r = current();
+      if (!admin(r) || typeof reply !== 'function') return;
+      if (r.phase !== 'lobby' || !Array.isArray(ids) || ids.length > bank.length || !ids.every(id => bankIds.has(id))) {
+        return reply({error:'La sélection se modifie avant le lancement.'});
+      }
+      r.excluded = new Set(ids);
+      reply({excluded:[...r.excluded]});
     });
     s.on('disconnect',() => {
       const r = current(), p = player(r);
