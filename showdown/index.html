@@ -11,6 +11,34 @@
 </head>
 <body>
 <main id="app" aria-live="polite"><p>Connexion au jeu…</p></main>
+<dialog id="bank-dialog" aria-labelledby="bank-title">
+  <header class="bank-heading">
+    <h2 id="bank-title">Banque de questions</h2>
+    <button class="secondary" data-bank-action="close">Fermer</button>
+  </header>
+  <div class="bank-filters">
+    <input id="bank-search" type="search" aria-label="Rechercher dans la banque" placeholder="Rechercher dans la banque">
+    <select id="bank-category" aria-label="Catégorie"></select>
+    <select id="bank-level" aria-label="Difficulté">
+      <option value="0">Tous les niveaux</option><option value="1">Facile</option>
+      <option value="2">Intermédiaire</option><option value="3">Difficile</option>
+    </select>
+  </div>
+  <p id="bank-count"></p>
+  <div class="bank-actions">
+    <button data-bank-action="apply">Appliquer à cette partie</button>
+    <button class="secondary" data-bank-action="clear">Tout réactiver</button>
+    <button class="secondary" data-bank-action="save">Mémoriser la sélection</button>
+    <button class="secondary" data-bank-action="load">Charger la sélection</button>
+  </div>
+  <p id="bank-status" role="status"></p>
+  <section id="bank-list" aria-label="Questions"></section>
+  <nav class="bank-pagination" aria-label="Pages de questions">
+    <button class="secondary" data-bank-action="prev">Précédente</button>
+    <span id="bank-page"></span>
+    <button class="secondary" data-bank-action="next">Suivante</button>
+  </nav>
+</dialog>
 <audio id="welcome" src="/showdown/accueil.mp3" loop preload="none"></audio>
 </body>
 </html>
